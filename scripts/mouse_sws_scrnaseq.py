@@ -1,22 +1,22 @@
 # -*- coding: utf-8 -*-
 """
-小鼠SWS单细胞转录组分析代码
+Single-cell RNA sequencing analysis of a mouse model of Sturge-Weber syndrome (SWS).
 
-分析顺序：
-1. 原始10x数据读取、质量控制、标准化、降维聚类及cluster marker识别；
-2. 根据marker结果完成细胞大类注释，并提取内皮细胞及其亚群；
-3. 分析内皮细胞亚群的差异表达、功能富集、细胞周期及信号通路特征；
-4. 进行MELD疾病状态评分及动静脉特征评分；
-5. 分析tdTomato阳性内皮细胞及其亚群的转录特征；
-6. 基于loom数据进行RNA velocity分析。
+Workflow
+1. Load 10x matrices, filter and normalize counts, cluster cells, and identify markers.
+2. Review markers, assign cell types, and extract endothelial cell (EC) subtypes.
+3. Analyze EC markers, enrichment, cell cycle, arterial and venous scores, and signaling.
+4. Compare tdTomato-positive ECs across conditions and estimate group likelihoods with MELD.
+5. Analyze externally generated DESeq2 results when available.
+6. Estimate RNA velocity from matched loom data.
 
-输入目录：
-data/matrix/  各样本10x表达矩阵目录
-data/loom/    各样本loom文件
+Inputs
+data/matrix/             One 10x matrix directory per sample
+data/loom/               Optional loom files, one per sample
+results/deseq2_results/  Optional DESeq2 tables
 
-输出目录：
-results/      处理后的数据、统计表及差异/富集分析结果
-results/figures/  可视化结果
+Outputs
+results/                 AnnData objects, summary tables, and figures
 """
 
 from pathlib import Path
@@ -29,8 +29,8 @@ import anndata as ad
 import matplotlib.pyplot as plt
 from scipy import sparse
 
-# ==================== 0.参数设置 ====================
-# 按样本实际存放位置修改数据目录。所有中间h5ad文件均采用通用文件名。
+# ==================== 0. Configuration ====================
+# Adjust paths to match your data layout. Output names are reused on each run.
 ROOT = Path(__file__).resolve().parents[1]
 MATRIX_DIR = ROOT / "data" / "matrix"
 LOOM_DIR = ROOT / "data" / "loom"
@@ -38,8 +38,8 @@ DESEQ2_DIR = ROOT / "results" / "deseq2_results"
 OUTPUT_DIR = ROOT / "results"
 FIGURE_DIR = OUTPUT_DIR / "figures"
 
-# 以下为已上传Notebook中实际启用的10x矩阵样本。
-# 原Notebook中WT_2和WT_3矩阵读取语句被注释，因此这里不将其列入原始矩阵样本。
+# These are the six 10x matrices loaded in the original notebook.
+# The notebook left WT_2 and WT_3 commented out when loading matrices.
 SAMPLES = [
     {"sample": "CM12_1", "matrix": "CM12_1", "group": "CM12", "condition": "CM"},
     {"sample": "CM12_2", "matrix": "CM12_2", "group": "CM12", "condition": "CM"},
@@ -49,8 +49,8 @@ SAMPLES = [
     {"sample": "WT_1", "matrix": "WT28", "group": "WT", "condition": "WT"},
 ]
 
-# 根据cluster marker结果填写聚类编号与细胞类型的对应关系。
-# 内皮细胞亚群标签使用aEC、vEC、cEC和dEC；其余细胞类型按实际注释填写。
+# Map each cluster ID to a cell type after reviewing the markers.
+# Use the exact labels in EC_TYPES for EC subtypes. The examples below are placeholders.
 CLUSTER_TO_CELLTYPE = {
     # "0": "aEC",
     # "1": "vEC",
@@ -60,7 +60,7 @@ CLUSTER_TO_CELLTYPE = {
 
 EC_TYPES = ["aEC", "vEC", "cEC", "dEC"]
 
-# 质量控制及降维聚类参数。
+# Quality control, dimensionality reduction, and clustering parameters.
 MIN_GENES_PER_CELL = 300
 MIN_CELLS_PER_GENE = 50
 MAX_GENES_PER_CELL = 4000
@@ -71,7 +71,7 @@ N_NEIGHBORS = 100
 N_PCS = 30
 LOUVAIN_RESOLUTION = 1.0
 
-# loom文件样本名。文件应位于data/loom/目录下。
+# Look for <sample_id>.loom in data/loom/. This list is broader than SAMPLES.
 LOOM_SAMPLES = [
     "CM12_1", "CM12_2", "CM12_3", "CM12_4",
     "CM28_1", "CM28_2", "WT_1", "WT_2", "WT_3",
@@ -83,24 +83,24 @@ sc.settings.figdir = str(FIGURE_DIR)
 sc.settings.verbosity = 2
 
 
-# 将稀疏表达矩阵中的单列基因表达转换为一维数组，便于后续状态判断和统计。
+# Flatten a single gene's expression values, converting sparse input if necessary.
 def to_dense_1d(x):
     if sparse.issparse(x):
         x = x.toarray()
     return np.asarray(x).reshape(-1)
 
 
-# 根据当前AnnData对象中的基因名筛选可用基因，避免因数据集缺少某些基因而中断分析。
+# Keep only genes present in the selected expression matrix.
 def available_genes(adata, genes, use_raw=True):
     gene_names = adata.raw.var_names if use_raw and adata.raw is not None else adata.var_names
     return [gene for gene in genes if gene in gene_names]
 
 
-# 按生物学样本汇总细胞的原始整数计数，生成基因×样本的pseudo-bulk矩阵。
-# 该矩阵可作为后续DESeq2分析的输入；不能用log1p后的表达量替代原始计数。
+# Sum raw counts by biological sample to create a gene-by-sample matrix for DESeq2.
+# Log-normalized values cannot substitute for raw counts.
 def export_pseudobulk(adata, label):
     if "counts" not in adata.layers:
-        warnings.warn(f"{label}: 缺少原始计数层，跳过pseudo-bulk导出。")
+        warnings.warn(f"{label}: missing raw counts layer. Skipping pseudobulk export.")
         return
     if adata.n_obs == 0:
         return
@@ -126,8 +126,8 @@ def export_pseudobulk(adata, label):
     )
 
 
-# 按原始Notebook中的做法，对单细胞评分进行组间Mann–Whitney U检验，并进行BH校正。
-# 该结果反映细胞层面的分布差异；正式生物学推断还应结合样本层面的重复设计解释。
+# Compare cell scores with two-sided Mann-Whitney U tests and Benjamini-Hochberg correction.
+# These tests describe cell distributions. Biological inference requires independent samples.
 def run_cell_level_pairwise_test(adata, score_col, label):
     from scipy.stats import mannwhitneyu
     from statsmodels.stats.multitest import multipletests
@@ -159,7 +159,7 @@ def run_cell_level_pairwise_test(adata, score_col, label):
         result.to_csv(OUTPUT_DIR / f"{label}_cell_level_tests.csv", index=False)
 
 
-# 对给定差异基因列表进行GO Biological Process和KEGG过度富集分析。
+# Test for overrepresentation of GO biological processes and KEGG pathways.
 def run_enrichment(gene_list, prefix):
     import gseapy as gp
 
@@ -180,12 +180,12 @@ def run_enrichment(gene_list, prefix):
         result.res2d.to_csv(OUTPUT_DIR / f"{prefix}_{suffix}_enrichment.csv", index=False)
 
 
-# ==================== 1.原始数据处理、质量控制及聚类 ====================
-# 逐个读取10x矩阵，添加样本、组别和条件信息，并按共同基因集合合并样本。
-# 随后过滤低质量细胞和低表达基因，保存原始counts，再进行标准化和降维聚类。
-# 本函数同时输出QC统计表、UMAP、候选marker图及各cluster的marker基因表。
+# ==================== 1. Preprocessing, quality control, and clustering ====================
+# Load sample metadata, combine shared genes, and filter cells and genes.
+# Preserve counts before normalization and clustering.
+# Export QC summaries, UMAPs, candidate marker plots, and cluster marker tables.
 def load_and_cluster():
-    # 1.1 读取10x矩阵并为细胞条形码添加样本后缀，防止不同样本的barcode重复。
+    # 1.1 Append the sample ID to each barcode to distinguish cells across samples.
     sample_objects = []
     for item in SAMPLES:
         matrix_path = MATRIX_DIR / item["matrix"]
@@ -201,15 +201,15 @@ def load_and_cluster():
         sample.obs_names = [f"{barcode}{item['sample']}" for barcode in sample.obs_names.astype(str)]
         sample_objects.append(sample)
 
-    # 1.2 仅保留所有样本共有的基因，合并成统一AnnData对象。
+    # 1.2 Combine samples in one AnnData object using the intersection of their genes.
     adata = ad.concat(sample_objects, join="inner", index_unique=None, merge="same")
     adata.obs_names_make_unique()
     adata.var_names_make_unique()
 
     sc.pp.filter_cells(adata, min_genes=MIN_GENES_PER_CELL)
     sc.pp.filter_genes(adata, min_cells=MIN_CELLS_PER_GENE)
-    # 原始Notebook中使用线粒体比例及检测基因数进行过滤；上传文件未见Scrublet调用。
-    # 若实际分析使用了Scrublet，应将真实运行代码补入此处并确保论文方法与代码一致。
+    # The original notebook filtered on mitochondrial fraction and detected genes.
+    # It did not include a Scrublet call. Document any separate doublet filtering.
     adata.var["mt"] = adata.var_names.str.startswith(("mt-", "MT-"))
     sc.pp.calculate_qc_metrics(
         adata,
@@ -219,7 +219,7 @@ def load_and_cluster():
         inplace=True,
     )
 
-    # 1.3 汇总每个样本的细胞数、检测基因数、UMI数及线粒体比例。
+    # 1.3 Summarize cells, detected genes, UMIs, and mitochondrial percentages by sample.
     qc = (
         adata.obs.groupby("sample", observed=True)
         .agg(
@@ -245,14 +245,14 @@ def load_and_cluster():
     )
     adata = adata[keep].copy()
 
-    # 1.4 在标准化前保存原始整数计数，供pseudo-bulk计数矩阵构建使用。
+    # 1.4 Preserve raw counts for pseudobulk export.
     adata.layers["counts"] = adata.X.copy()
-    # 1.5 每细胞总计数归一化至10,000并进行log1p转换。
+    # 1.5 Normalize each cell to TARGET_SUM (default 10,000) and apply log1p.
     sc.pp.normalize_total(adata, target_sum=TARGET_SUM)
     sc.pp.log1p(adata)
     adata.raw = adata.copy()
 
-    # 1.6 筛选高变基因，并在高变基因空间进行PCA、Harmony批次校正及无监督聚类。
+    # 1.6 Use highly variable genes for PCA, Harmony integration, and clustering.
     sc.pp.highly_variable_genes(
         adata,
         flavor="cell_ranger",
@@ -323,17 +323,17 @@ def load_and_cluster():
     return adata
 
 
-# ==================== 2.细胞大类注释 ====================
-# 根据cluster marker表和候选marker可视化结果，人工确认cluster与细胞类型的对应关系。
-# 由于原Notebook没有包含完整的cluster-to-celltype映射，CLUSTER_TO_CELLTYPE需根据实际注释填写。
+# ==================== 2. Cell type annotation ====================
+# Review the marker table and plots before assigning labels to clusters.
+# The original notebook did not include a complete cluster-to-cell-type mapping.
 def annotate_cells(adata):
     clusters = set(adata.obs["louvain_1.0"].astype(str).unique())
     mapping = {str(key): value for key, value in CLUSTER_TO_CELLTYPE.items()}
     missing = sorted(clusters - set(mapping))
     if missing:
         raise SystemExit(
-            "请根据cluster_marker_genes.csv和marker图填写CLUSTER_TO_CELLTYPE；"
-            f"尚未注释的cluster：{missing}。聚类对象已保存至results/all_cells_clustered.h5ad。"
+            "Use results/cluster_marker_genes.csv and the marker plots to fill in CLUSTER_TO_CELLTYPE. "
+            f"Unannotated clusters: {missing}. Clustered cells saved to results/all_cells_clustered.h5ad."
         )
 
     adata.obs["cell_type_large"] = (
@@ -361,9 +361,9 @@ def annotate_cells(adata):
     return adata
 
 
-# ==================== 3.tdTomato状态判定 ====================
-# 依据标准化前保存的tdTomato原始计数判断阳性状态；表达计数大于0判定为阳性。
-# 如果表达矩阵中不存在tdTomato基因，则将状态标记为Unknown，不将未匹配细胞归为阴性。
+# ==================== 3. tdTomato status ====================
+# A positive cell has at least one raw tdTomato count.
+# Assign Unknown if the gene or counts layer is missing.
 def assign_tdTomato_status(adata):
     if "tdTomato" not in adata.var_names or "counts" not in adata.layers:
         adata.obs["tdTomato_status"] = "Unknown"
@@ -389,9 +389,9 @@ def assign_tdTomato_status(adata):
     return adata
 
 
-# ==================== 4.去除fEC并提取内皮细胞 ====================
-# 按已注释的cell_type_large去除fEC，保留其余目标血管相关细胞；
-# 随后提取aEC、vEC、cEC和dEC，输出样本及亚群细胞数量统计。
+# ==================== 4. Exclude fECs and extract endothelial cells ====================
+# Save all cells except those labeled fEC, then select the four EC subtypes.
+# Count cells by sample and subtype.
 def extract_cell_subsets(adata):
     adata = assign_tdTomato_status(adata)
     vascular = adata[~adata.obs["cell_type_large"].astype(str).isin(["fEC"])].copy()
@@ -399,7 +399,7 @@ def extract_cell_subsets(adata):
 
     ec = vascular[vascular.obs["cell_type_large"].astype(str).isin(EC_TYPES)].copy()
     if ec.n_obs == 0:
-        raise ValueError(f"未提取到EC细胞，请检查注释标签是否为{EC_TYPES}。")
+        raise ValueError(f"No endothelial cells found. Check that the labels match {EC_TYPES}.")
     ec.write_h5ad(OUTPUT_DIR / "endothelial_cells.h5ad", compression="gzip")
 
     ec_counts = (
@@ -412,12 +412,12 @@ def extract_cell_subsets(adata):
     return vascular, ec
 
 
-# ==================== 5.内皮细胞亚群详细分析 ====================
-# 5.1 检查内皮细胞身份标志及动静脉、血管生成和信号通路相关基因表达；
-# 5.2 筛选dEC相对于其他内皮细胞的marker，并对上调marker进行功能富集；
-# 5.3 根据S期和G2/M期基因集计算细胞周期评分，统计增殖细胞比例；
-# 5.4 计算vEC静脉特征评分和aEC动脉特征评分；
-# 5.5 导出各内皮亚群的pseudo-bulk原始计数矩阵，供DESeq2分析。
+# ==================== 5. Endothelial cell subtypes ====================
+# 5.1 Inspect EC identity, arterial and venous markers, angiogenesis, and signaling.
+# 5.2 Compare dECs with the remaining ECs and test upregulated markers for enrichment.
+# 5.3 Score S and G2/M gene sets and summarize the fraction of proliferating cells.
+# 5.4 Score venous identity in vECs and arterial identity in aECs.
+# 5.5 Export pseudobulk counts for each EC subtype for use with DESeq2.
 def analyze_endothelial_cells(ec):
     ec_markers = [
         "Pecam1", "Cdh5", "Vwf", "Slco1c1", "Cldn5", "Tjp1", "Mfsd2a",
@@ -464,7 +464,7 @@ def analyze_endothelial_cells(ec):
         try:
             run_enrichment(dec_up["names"].tolist(), "dEC_up")
         except Exception as exc:
-            warnings.warn(f"dEC富集分析未完成：{exc}")
+            warnings.warn(f"Enrichment analysis for dEC markers failed: {exc}")
 
     s_genes = [
         "Mcm5", "Pcna", "Tyms", "Fen1", "Mcm2", "Mcm4", "Rrm1", "Ung",
@@ -547,9 +547,9 @@ def analyze_endothelial_cells(ec):
     return ec
 
 
-# ==================== 6.信号通路及血管生成相关基因分析 ====================
-# 按原Notebook展示PI3K–AKT–mTOR、MAPK、VEGF及ANGPT–TIE相关基因，
-# 并统计Angpt1、Angpt2、Tek、Tie1和Foxo1在不同内皮亚群/组别中的平均表达及阳性比例。
+# ==================== 6. Signaling and angiogenesis ====================
+# Plot PI3K-AKT-mTOR, MAPK, VEGF, and ANGPT-TIE genes by EC subtype and group.
+# Summarize mean expression and detection rates for selected angiogenesis genes.
 def analyze_pathway_and_angiogenesis(ec):
     pathway_sets = {
         "PI3K_AKT_mTOR": [
@@ -583,7 +583,7 @@ def analyze_pathway_and_angiogenesis(ec):
     if not target_genes:
         return
 
-    # X为log1p标准化表达矩阵；表达值大于0用于统计检测到该基因的细胞比例。
+    # X contains log-normalized values. Positive values indicate detection.
     expr = ec[:, target_genes].X
     if sparse.issparse(expr):
         expr = expr.toarray()
@@ -611,10 +611,10 @@ def analyze_pathway_and_angiogenesis(ec):
         index=False,
     )
 
-    # 导出逐细胞表达表，便于后续绘图或按样本重新汇总。
+    # Save cell-level values for plotting or aggregation by sample.
     expr_df.to_csv(OUTPUT_DIR / "EC_angiogenic_gene_expression_by_cell.csv")
 
-    # 对原Notebook重点关注的Lrg1、Tek、Vegfc等基因，比较aEC和vEC在不同组别中的表达。
+    # Compare response genes such as Lrg1, Tek, and Vegfc by EC subtype and condition.
     response_genes = [
         "Lrg1", "Tek", "Vegfc", "Klf2", "Fn1",
         "Igfbp3", "Egfl7", "Mgp", "Mmrn2", "Angpt2",
@@ -656,9 +656,9 @@ def analyze_pathway_and_angiogenesis(ec):
 
 
 
-# ==================== 7.tdTomato阳性内皮细胞分析 ====================
-# 统计tdTomato阳性细胞在样本、实验组及内皮亚群中的分布；
-# 对阳性内皮细胞及aEC、vEC子集进行组间差异表达分析，并比较两类亚群的响应差异。
+# ==================== 7. tdTomato-positive endothelial cells ====================
+# Count positive ECs by condition and subtype. Compare CM with WT in positive ECs,
+# then compare the responses of the aEC and vEC subsets.
 def analyze_tdTomato(ec):
     if "tdTomato_status" not in ec.obs:
         return
@@ -702,7 +702,7 @@ def analyze_tdTomato(ec):
             run_enrichment(sig.loc[sig["logfoldchanges"] > 0, "names"], "tdTomato_positive_EC_up")
             run_enrichment(sig.loc[sig["logfoldchanges"] < 0, "names"], "tdTomato_positive_EC_down")
         except Exception as exc:
-            warnings.warn(f"tdTomato阳性EC富集分析未完成：{exc}")
+            warnings.warn(f"Enrichment analysis for tdTomato-positive ECs failed: {exc}")
 
     subtype_results = {}
     for cell_type in ["aEC", "vEC"]:
@@ -771,15 +771,15 @@ def analyze_tdTomato(ec):
                 )
                 prerank.res2d.to_csv(OUTPUT_DIR / "tdTomato_positive_aEC_vEC_delta_GSEA.csv", index=False)
             except Exception as exc:
-                warnings.warn(f"aEC/vEC差异响应GSEA未完成：{exc}")
+                warnings.warn(f"GSEA for the difference in aEC and vEC responses failed: {exc}")
 
 
 
 
-# ==================== 8.MELD疾病状态评分 ====================
-# 排除dEC后，分别比较CM12与WT、CM28与CM12。
-# 使用GO内皮相关基因及炎症、内皮功能障碍和血管生成相关基因构建特征集合，
-# 计算细胞的组别似然评分，并按内皮亚群汇总。
+# ==================== 8. MELD group likelihoods ====================
+# Exclude dECs and compare CM12 with WT and CM28 with CM12.
+# Combine endothelial GO genes, when available, with the specified gene lists.
+# Estimate group likelihoods per cell and report means by EC subtype and group.
 
 def run_meld(ec):
     try:
@@ -788,7 +788,7 @@ def run_meld(ec):
     except ImportError:
         return
 
-    # MELD使用的基因集合包括炎症、内皮功能障碍和血管生成相关基因。
+    # Genes associated with inflammation, endothelial dysfunction, and angiogenesis.
     inflammation_genes = [
         "Icam1", "Vcam1", "Sele", "Selp", "Ccl2", "Cxcl1", "Cxcl8", "Cxcl10", "Cxcl12", "Il1b",
         "Il6", "Tnf", "Tnfaip3", "Nfkb1", "Rela", "Relb", "Stat1", "Stat3", "Irf1", "Nos2",
@@ -842,21 +842,21 @@ def run_meld(ec):
 
 
 
-# ==================== 9.读取DESeq2结果并进行功能富集 ====================
-# 上传的Notebook包含pseudo-bulk矩阵导出和DESeq2结果读取/富集代码，
-# 但未包含DESeq2的R执行脚本。此处读取独立DESeq2分析生成的结果表。
-# 结果表需包含gene_name、log2FoldChange、pvalue、baseMean等列。
+# ==================== 9. Enrichment analysis of DESeq2 results ====================
+# The notebook exported pseudobulk counts and analyzed DESeq2 output.
+# Run DESeq2 separately in R and provide one CSV file per comparison.
+# Required fields are gene_name (or gene), log2FoldChange, pvalue, and baseMean.
 def analyze_deseq2_results():
     if not DESEQ2_DIR.exists():
         warnings.warn(
-            f"未找到DESeq2结果目录：{DESEQ2_DIR}。"
-            "已导出的pseudo-bulk矩阵可在DESeq2分析后放入该目录。"
+            f"DESeq2 results directory not found: {DESEQ2_DIR}. "
+            "Run DESeq2 separately on the pseudobulk counts and place its result tables there."
         )
         return
 
     result_files = sorted(DESEQ2_DIR.glob("*DESeq2*.csv"))
     if not result_files:
-        warnings.warn(f"{DESEQ2_DIR}中没有匹配*DESeq2*.csv的结果文件。")
+        warnings.warn(f"No files matching *DESeq2*.csv in {DESEQ2_DIR}.")
         return
 
     import gseapy as gp
@@ -868,7 +868,7 @@ def analyze_deseq2_results():
         )
         required = {"log2FoldChange", "pvalue", "baseMean"}
         if gene_col is None or not required.issubset(deg.columns):
-            warnings.warn(f"{file_path.name}缺少所需列，跳过。")
+            warnings.warn(f"Skipping {file_path.name} because required columns are missing.")
             continue
 
         deg = deg.dropna(subset=[gene_col, "log2FoldChange", "pvalue"]).copy()
@@ -898,10 +898,10 @@ def analyze_deseq2_results():
                     )
                 except Exception as exc:
                     warnings.warn(
-                        f"{file_path.name}的{direction}基因{library_name}富集未完成：{exc}"
+                        f"{file_path.name}: enrichment for {direction}regulated genes failed in {library_name}: {exc}"
                     )
 
-        # GSEA按log2FoldChange排序，保留全体可用基因，不仅限于显著差异基因。
+        # Rank all usable genes by log2 fold change for GSEA, regardless of significance.
         ranked = deg[[gene_col, "log2FoldChange"]].dropna().drop_duplicates(gene_col)
         ranked = ranked.sort_values("log2FoldChange", ascending=False)
         if len(ranked) >= 10:
@@ -922,22 +922,22 @@ def analyze_deseq2_results():
                     index=False,
                 )
             except Exception as exc:
-                warnings.warn(f"{file_path.name}的GSEA未完成：{exc}")
+                warnings.warn(f"GSEA failed for {file_path.name}: {exc}")
 
 
 
 
-# ==================== 10.RNA velocity分析 ====================
-# 读取各样本loom文件，合并spliced、unspliced及ambiguous转录本信息，
-# 与内皮细胞对象按细胞和基因交集匹配，再计算RNA velocity、velocity graph并绘制流线图。
-# 原Notebook实际执行了velocity及velocity_graph；未见recover_dynamics和latent_time的执行代码。
+# ==================== 10. RNA velocity ====================
+# Match loom layers to ECs by cell and gene, then estimate RNA velocity.
+# Compute the velocity graph and visualize the flow on the UMAP embedding.
+# The original notebook did not call recover_dynamics or latent_time.
 def run_velocity(ec):
     try:
         import scvelo as scv
     except ImportError:
         return
 
-    # 8.1 读取loom文件并添加样本信息。
+    # 10.1 Load available loom files and append sample IDs.
     loom_adatas = []
     for sample_id in LOOM_SAMPLES:
         loom_path = LOOM_DIR / f"{sample_id}.loom"
@@ -951,7 +951,7 @@ def run_velocity(ec):
     if not loom_adatas:
         return
 
-    # 8.2 合并各样本loom对象，再与EC对象按细胞和基因交集匹配。
+    # 10.2 Merge loom data and identify cells and genes shared with the EC object.
     merged_loom = ad.concat(
         loom_adatas,
         join="outer",
@@ -966,11 +966,11 @@ def run_velocity(ec):
     ec.obs_names_make_unique()
     common_cells = ec.obs_names.intersection(merged_loom.obs_names)
     if len(common_cells) == 0:
-        warnings.warn("loom与EC对象没有匹配到共同细胞，跳过RNA velocity。")
+        warnings.warn("No cells match between the loom and EC data. Skipping RNA velocity.")
         return
     common_genes = ec.var_names.intersection(merged_loom.var_names)
     if len(common_genes) == 0:
-        warnings.warn("loom与EC对象没有匹配到共同基因，跳过RNA velocity。")
+        warnings.warn("No genes match between the loom and EC data. Skipping RNA velocity.")
         return
 
     ec_velocity = ec[common_cells, common_genes].copy()
@@ -979,10 +979,10 @@ def run_velocity(ec):
         if layer in loom_aligned.layers:
             ec_velocity.layers[layer] = loom_aligned.layers[layer].copy()
 
-    # 8.3 对匹配后的spliced/unspliced数据进行过滤、归一化及邻域矩计算。
+    # 10.3 Filter and normalize matched spliced and unspliced counts, then compute moments.
     scv.pp.filter_and_normalize(ec_velocity)
     scv.pp.moments(ec_velocity)
-    # 8.4 计算RNA velocity和细胞状态转移图，并投射至UMAP空间。
+    # 10.4 Estimate velocities, build the transition graph, and plot UMAP streamlines.
     scv.tl.velocity(ec_velocity)
     scv.tl.velocity_graph(ec_velocity)
     if "X_umap" in ec_velocity.obsm:
@@ -997,9 +997,9 @@ def run_velocity(ec):
 
 
 
-# ==================== 11.主流程 ====================
-# 按顺序执行数据处理、注释、EC提取及内皮细胞下游分析。
-# 若聚类注释尚未完成，程序会先保存聚类对象并提示填写CLUSTER_TO_CELLTYPE。
+# ==================== 11. Main workflow ====================
+# Cluster and annotate cells, extract ECs, and run downstream analyses.
+# If annotations are incomplete, stop after saving the clustered object and markers.
 def main():
     adata = load_and_cluster()
     adata = annotate_cells(adata)

@@ -1,16 +1,11 @@
-# 10x Genomics矩阵目录
+# Input data
 
-将每个样本的10x Genomics矩阵放入独立子目录。默认目录名称在`SAMPLES`变量中定义。
+| Input | Location | Required for |
+| --- | --- | --- |
+| [10x Genomics matrices](matrix/README.md) | `data/matrix/<matrix>/` | Preprocessing and clustering |
+| [Loom files](loom/README.md) | `data/loom/<sample>.loom` | RNA velocity |
+| [DESeq2 result tables](../WORKFLOW.md#deseq2-results) | `results/deseq2_results/*DESeq2*.csv` | Enrichment of external DESeq2 results |
 
-示例：
+Check the [sample table](../README.md#prepare-the-data) before running the workflow. The `matrix` field determines the input folder. The `sample` field identifies cells and links them to loom files.
 
-```text
-matrix/
-├── CM12_1/
-│   ├── matrix.mtx.gz
-│   ├── features.tsv.gz
-│   └── barcodes.tsv.gz
-└── ...
-```
-
-请勿将受限制或不适合公开共享的原始数据提交到公开GitHub仓库。
+Keep raw and restricted data out of version control.
